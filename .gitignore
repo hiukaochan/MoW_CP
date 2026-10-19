@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+outputs/
+data/*
+!data/README.md
+checkpoints/*
+!checkpoints/README.md
+.DS_Store
