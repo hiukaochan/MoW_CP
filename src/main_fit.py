@@ -1,0 +1,143 @@
+"""Algorithm A: fit and freeze the predictor.  Only D_fit is read here.
+
+python src/main_fit.py --model ViT-B-32 --run my_run
+
+Split the pooled test sets (Eq. 8), train the gate on D_fit, choose the dynamic layers, statically
+merge the rest, check the per-sample merge against the explicit one, and save everything that
+main_forward.py and main_conformal.py need to <out-root>/<run>/.
+"""
+import argparse
+import copy
+import os
+import random
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+from torchvision.transforms import TrivialAugmentWide
+from tqdm import tqdm
+
+import config
+import static_merge
+from conformal import eps_lower_bound
+from dynamic import DynamicEncoder, select_dynamic_params, self_check
+from gating import GatingNet, train_gate
+from heads import get_classification_head
+from splits import CAL, CAL_RULES, FIT, TEST, PooledDataset, make_split
+
+
+def parse():
+    ap = config.add_common_args(argparse.ArgumentParser())
+    ap.add_argument('--model', default='ViT-L-14', help='ViT-L-14 or ViT-B-32')
+    ap.add_argument('--tasks', type=lambda s: s.split(','), default=config.TASKS)
+    ap.add_argument('--seed', type=int, default=0, help='seeds the split, the gate fit and the static-merge fit')
+    ap.add_argument('--cal-rule', default='half', choices=CAL_RULES,
+                    help='half: n_k = floor((N_k - |U_k|) / 2) (pilot); eq8: Eq. (8)')
+    ap.add_argument('--limit-per-task', type=int, default=None, help='subsample each task (smoke runs)')
+    ap.add_argument('--m', type=int, default=5, help='number of dynamic attention / MLP blocks')
+    ap.add_argument('--alpha', type=float, default=0.1, help='target miscoverage; fixes eps when --eps auto')
+    ap.add_argument('--eps', default='auto', help="gate smoothing in (0, 1], or 'auto' for the bound of Eq. (4)")
+    ap.add_argument('--gating-epochs', type=int, default=5)
+    ap.add_argument('--gating-lr', type=float, default=1e-4)
+    ap.add_argument('--static', default='adamergingpp', choices=static_merge.METHODS)
+    ap.add_argument('--scaling-coef', type=float, default=0.3, help='task_arithmetic / ties')
+    ap.add_argument('--ties-k', type=float, default=20, help='TIES: percentage of entries kept')
+    ap.add_argument('--adamerging-steps', type=int, default=500)
+    ap.add_argument('--adamerging-batch-size', type=int, default=16)
+    ap.add_argument('--merge-device', default='cpu', help='where AdaMerging keeps the K+1 parameter copies')
+    ap.add_argument('--static-ckpt', default=None, help='authors_ckpt: path to lw_adamergingpp.pth')
+    ap.add_argument('--skip-self-check', action='store_true')
+    return ap.parse_args()
+
+
+def main():
+    a = parse()
+    out = config.run_dir(a)
+    log = config.create_log(out, 'log_fit.txt')
+    random.seed(a.seed)
+    np.random.seed(a.seed)
+    torch.manual_seed(a.seed)  # also seeds CUDA
+    K = len(a.tasks)
+
+    encoder = config.load_pretrained_encoder(a.ckpt_root, a.model)
+    ptm = encoder.state_dict()
+    fts = [config.load_finetuned_state_dict(a.ckpt_root, a.model, t)
+           for t in tqdm(a.tasks, desc='Loading checkpoints')]
+
+    # ---- data: D_fit / D_cal / D_test over the pooled test sets (Eq. 8)
+    pps = copy.deepcopy(encoder.val_preprocess)  # Data Augmentation for the gate, as in MoW
+    pps.transforms.insert(0, TrivialAugmentWide())
+    dss = config.load_test_datasets(a.tasks, encoder.val_preprocess, a)
+    dss_aug = config.load_test_datasets(a.tasks, pps, a)
+    split = make_split([len(ds) for ds in dss], a.seed, a.limit_per_task, a.cal_rule)
+    task, local, role = split['task'], split['local'], split['role']
+    sizes = {r: [int(((role == c) & (task == k)).sum()) for k in range(K)]
+             for r, c in [('fit', FIT), ('cal', CAL), ('test', TEST)]}
+    log.info(f'split sizes per task: {sizes}; min_k n_k = {min(sizes["cal"])}')
+
+    if a.eps == 'auto':
+        eps = eps_lower_bound(K, a.alpha, min(sizes['cal']))
+        if eps > 1:
+            log.warning(f'Eq. (4) is infeasible (lower bound {eps:.3f} > 1); using eps = 1')
+            eps = 1.0
+    else:
+        eps = float(a.eps)
+    log.info(f'eps = {eps:.6f}')
+
+    # ---- gate (lines 1-3)
+    fit = role == FIT
+    gate = GatingNet(num_task=K)
+    train_gate(gate, PooledDataset(dss_aug, task[fit], local[fit]), a.gating_epochs, a.batch_size,
+               a.gating_lr, a.device, a.num_workers, log)
+    gate.cpu()
+
+    # ---- dynamic layers (lines 5-12)
+    dyn_params, dyn_info = select_dynamic_params(fts, a.m, a.model)
+    log.info(f"dynamic attention blocks {dyn_info['attn_blocks']}, MLP blocks {dyn_info['mlp_blocks']}, "
+             f"also {dyn_info['visual_extra']}; {len(dyn_params)} dynamic tensors")
+
+    # ---- static merge (lines 13-15)
+    log.info(f'static merge: {a.static}')
+    if a.static == 'weight_average':
+        merged = static_merge.weight_average(ptm, fts)
+    elif a.static == 'task_arithmetic':
+        merged = static_merge.task_arithmetic(ptm, fts, a.scaling_coef)
+    elif a.static == 'ties':
+        merged = static_merge.ties(ptm, fts, a.scaling_coef, a.ties_k)
+    elif a.static in static_merge.DATA_DEPENDENT:
+        tvs = static_merge.task_vectors(ptm, fts, ties_trim=a.static == 'adamergingpp', K=a.ties_k)
+        mow = config.mow_args(a.model, a.ckpt_root, a.data_location, a.device)
+        heads = [get_classification_head(mow, t) for t in a.tasks]
+        loaders = [DataLoader(PooledDataset(dss, task[fit & (task == k)], local[fit & (task == k)]),
+                              batch_size=a.adamerging_batch_size, shuffle=True, num_workers=a.num_workers)
+                   for k in range(K)]
+        merged = static_merge.adamerging(copy.deepcopy(encoder), ptm, tvs, heads, loaders,
+                                         steps=a.adamerging_steps, device=a.device,
+                                         merge_device=a.merge_device, log=log)
+    else:
+        path = a.static_ckpt or os.path.join(a.ckpt_root, a.model, 'lw_adamergingpp.pth')
+        log.warning(f'{path} was fitted on the full test sets, which include D_cal and D_test: '
+                    'Assumption 1 fails and the coverage guarantee does not formally hold for this run.')
+        merged = static_merge.authors_ckpt(encoder, path)
+    encoder.load_state_dict(merged)
+
+    # ---- the per-sample merge must reproduce the explicit one
+    err = None
+    if not a.skip_self_check:
+        err = self_check(DynamicEncoder(encoder, dyn_params), encoder, dyn_params, a.device)
+        log.info(f'self-check: max relative gap to the explicit merge = {err:.2e}')
+        assert err < 1e-3, 'per-sample dynamic encoder disagrees with the explicit merge'
+
+    # ---- freeze (lines 19-20)
+    torch.save(dict(model=a.model, tasks=a.tasks, gate_state=gate.state_dict(),
+                    gate_config=gate.model.config.to_dict(),
+                    static_state={k: v.cpu() for k, v in encoder.state_dict().items()},
+                    dyn_names=list(dyn_params), split=split), os.path.join(out, 'predictor.pt'))
+    np.savez(os.path.join(out, 'split.npz'), **split)
+    config.save_json(os.path.join(out, 'config.json'),
+                     dict(vars(a), K=K, eps=eps, sizes=sizes, dynamic=dyn_info, self_check=err))
+    log.info(f'saved the frozen predictor to {out}')
+
+
+if __name__ == '__main__':
+    main()

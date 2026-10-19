@@ -1,0 +1,11 @@
+torch
+torchvision
+open_clip_torch==2.0.2  # the task_vectors checkpoints are pickles saved with this version
+transformers
+pyarrow  # reads the Hugging Face dataset cache (src/hf_data.py)
+numpy
+scipy
+pandas
+matplotlib  # src/report.py
+tqdm
+pytest
