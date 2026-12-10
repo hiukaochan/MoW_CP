@@ -69,7 +69,8 @@ def test_table_on_fake_runs(tmp_path):
         p = np.eye(2)[task] * 0.9 + 0.05
         np.savez(d / "cache.npz", task=task, label=label, role=np.full(n, 2), p=p, q=q, offsets=np.array([0, 3, 6]),
                  tasks=np.array(tasks))
-    main_table.main(["--model", "M", "--tasks", "A,B", "--seeds", "0", "1", "--out-root", str(tmp_path)])
+    main_table.main(["--model", "M", "--tasks", "A,B", "--seeds", "0", "1", "--out-root", str(tmp_path),
+                     "--static-route", "gate"])
     for f in ["table.csv", "table.md", "table.tex", "table.png", "table_long.csv", "table_true_head.md"]:
         assert (root / f).exists(), f
     md = (root / "table.md").read_text()
