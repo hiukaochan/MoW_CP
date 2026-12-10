@@ -6,3 +6,6 @@ data/*
 checkpoints/*
 !checkpoints/README.md
 .DS_Store
+server-info.md
+*.pdf
+!algo.pdf
