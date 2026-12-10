@@ -1,6 +1,6 @@
 # MoW-CP: adaptive conformal prediction for dynamic model merging
 
-Implementation of `Adaptive_Model_Merging___CPAL.pdf` (the "spec" below). It combines
+Implementation of `algo.pdf` (the "spec" below; it supersedes `Adaptive_Model_Merging___CPAL.pdf`, whose equation numbers differ). It combines
 
 - **Mixture of Weights** (`../Mixture_of_Weights`): K fine-tuned CLIP ViTs, a MobileNetV2 gate, dynamic layers chosen by cross-task similarity and merged with input-dependent weights, K task heads;
 - **MoE-CP** (`../MoE_CP`): multinomial randomisation of the gate, likelihood weights, weighted conformal quantile with a test-point mass at +inf.
@@ -25,6 +25,13 @@ pip install -r requirements.txt
 python src/main_fit.py --model ViT-L-14 --run main         # Algorithm A, needs a GPU
 python src/main_forward.py --run main                      # network passes for B and C
 python src/main_conformal.py --run main --tau 1 --reps 20  # conformal step, CPU only
+```
+
+To train the gate with **Algorithm A2** (uncertainty-aware training, spec Sec. 3) instead of plain cross-entropy, add `--gate-algo A2` to `main_fit.py`. The gate loss is then `L_CE + lambda_unc * L_unc`. Here `L_unc` is a differentiable, leave-one-out, likelihood-weighted `(1 - alpha)`-quantile of the gate scores `1 - p_k(x)`, built in each minibatch with the same `tau`, `eps` and `alpha` that the conformal step uses. Everything after the gate (dynamic layers, static merge, forward and conformal steps) is unchanged. Pass the same `--tau` to `main_conformal.py`. A different value is logged as an ablation.
+
+```bash
+python src/main_fit.py --model ViT-B-32 --gate-algo A2 --tau 2 --eps 0.3 --run main_a2
+GATE_ALGO=A2 bash scripts/run_pilot.sh                     # pilot with the A2 gate: pilot_a2_s<seed>, pilot_a2_report
 ```
 
 By default the static merge is AdaMerging++ with its coefficients trained on D_fit, so the fit includes that training (`--adamerging-steps`, default 500). The K+1 parameter copies it combines are held on `--merge-device` (default `cpu`, as in Mixture_of_Weights; the training device is faster if they fit).
@@ -83,6 +90,12 @@ python src/main_conformal.py --run smoke
 | `--seed` | 0 | seed for the split, the gate fit and the static-merge fit |
 | `--cal-rule` | `half` | `half`: `n_k = floor((N_k - |U_k|)/2)` (pilot); `eq8`: Eq. (8) |
 | `--limit-per-task` | none | subsample each task before splitting |
+| `--gate-algo` | `A` | `A`: cross-entropy gate (Alg. A); `A2`: uncertainty-aware gate (Alg. A2) |
+| `--lambda-unc` | 1.0 | A2: weight `lambda_unc` of `L_unc` |
+| `--quantile-h` | 0.01 | A2: smoothing `h` of the soft quantile (scores lie in [0, 1]) |
+| `--tau` | 1 | A2: randomization parameter used in training; pass the same value to `main_conformal.py` |
+| `--gate-per-task` | 16 | A2: minibatch size `|I_k|` drawn from every task (at least 2, and should exceed `1/alpha`) |
+| `--n-anchors` | all | A2: anchors `|R_k|` per task, drawn at random from `I_k` |
 
 `main_conformal.py`: `--tau` (one or more, default 1), `--reps`, `--alpha` (one or more; all share each test point's draw of `L`), `--eps` (ablation only), `--seed`.
 
@@ -94,12 +107,18 @@ python src/main_conformal.py --run smoke
 |---|---|
 | Eq. (8), data split (and the pilot's per-task halves) | `splits.make_split`, `splits.cal_sizes` |
 | Alg. A 1-3, gate | `gating.GatingNet`, `gating.train_gate` |
+| Alg. A2 1-8, 25-28: stratified minibatches, CE, update, freeze | `gating.StratifiedBatchSampler`, `gating.train_gate_unc` |
+| Alg. A2 9-24, `L_unc` | `gating.uncertainty_loss` |
+| Def. 1, SoftWQ (Eq. 9-10); Def. 2, `sg` | `gating.soft_weighted_quantile`; `.detach()` on the weights |
+| Alg. A2 29-46 | the same code as Alg. A 4-21 |
 | Alg. A 5-12, dynamic layers | `dynamic.select_dynamic_params` |
 | Alg. A 13-15, static merge | `static_merge.py` |
 | Eq. (5), per-sample merged backbone | `dynamic.DynamicEncoder` |
 | Eq. (3), (4), (7) | `conformal.smooth_gate`, `eps_lower_bound`, `score` |
 | Alg. B | `main_forward.py` (network), `TaskwiseAdaptiveCP.calibrate` |
 | Alg. C | `main_forward.py` (network), `TaskwiseAdaptiveCP.quantiles`, `.predict_sets` |
+| Sec. 4, Eq. (12)-(16), Assumptions 1-4 | `conformal.draw_counts`, `weighted_quantiles`, `sets_from_quantiles` |
+| Theorem 1, Proposition 1 (Sec. 4-5) | checked numerically in `tests/test_conformal.py` |
 
 ## Where this departs from Mixture_of_Weights
 
@@ -119,6 +138,13 @@ Per-sample merging is done without copying weights into the model: the dynamic s
 - **Pool.** `N_k` is the size of task k's *test* split. The fine-tuned models were trained on the train splits, so only test data is exchangeable with new inputs.
 - **Dynamic layers.** The `m` attention and `m` MLP blocks are chosen as in Mixture_of_Weights (lowest pairwise cosine similarity). The embedding and normalization modules are all dynamic, as experiment.pdf asks: the patch embedding `conv1`, the class and positional embeddings, `ln_pre`, every block's `ln_1` / `ln_2`, and `ln_post`. This is a superset of Mixture_of_Weights' name filters, which leave `conv1`, `ln_pre` and `ln_post` static. The output projection `proj` is neither and stays static.
 - **Gate training.** MoW settings: MobileNetV2 pretrained on ImageNet, `TrivialAugmentWide`, Adam, lr 1e-4, 5 epochs, batch 32.
+- **Alg. A2 settings.**
+  - Each minibatch takes `--gate-per-task` distinct samples from every task. A task is reshuffled on its own when it runs out, so small tasks are seen more often. One epoch is `ceil(|D_fit| / (K * per_task))` steps.
+  - "Until converged" means `--gating-epochs` epochs.
+  - The anchor set `R_k` is all of `I_k` unless `--n-anchors` is given.
+  - The counts `L_i` are drawn without gradient. The likelihood weights pass through `sg`, so the gradient of `L_unc` reaches the gate only through the scores `1 - p_theta,k(x_j)`.
+  - The soft quantile is solved by bisection. Its gradient is the implicit-function one, `dQ/ds_j = w_j sigmoid'_j / sum_r w_r sigmoid'_r`.
+  - `L_unc` is also logged when `lambda_unc = 0`. That setting is CE on task-balanced batches.
 - **Static merge.** AdaMerging++ is the default (see the deviations below); `--static adamerging` gives plain layer-wise AdaMerging.
 - **Static-merge settings.** AdaMerging++ and AdaMerging use prior 0.3, Adam lr 1e-3, 500 steps, batch 16 per task; AdaMerging++ takes its task vectors from TIES (top 20% kept). Task Arithmetic and TIES use coefficient 0.3. All as in the MoW scripts.
 - **Repetitions.** `--reps R` redraws D_cal / D_test among the non-fit samples with the same `n_k`. D_fit and the fitted predictor stay fixed. The pilot instead repeats everything, split and fits included, with one `--seed` per run.
@@ -148,4 +174,5 @@ python -m pytest tests -q          # about 20 s on CPU, no data or checkpoints n
 | `test_hf_data.py` | the Arrow reader on a fake cache: test shards only and in order, RGB conversion, labels, reopening after pickling, missing task and wrong size |
 | `test_dynamic.py` | each per-sample module (LayerNorm on 2-D and 3-D inputs, Linear, attention, the conv1 patch embedding) equals the stock `nn` module with merged weights; the full dynamic encoder equals the explicit merge on an open_clip ViT-B-32 |
 | `test_static_merge.py` | the static merges on a toy model, including AdaMerging and AdaMerging++ on fit batches |
+| `test_gating_unc.py` | Alg. A2: SoftWQ solves Eq. (10), tends to the hard weighted quantile and to the split-CP quantile, and has the implicit gradient (checked by finite differences) and none to the weights; `uncertainty_loss` and its gradient equal a literal transcription of lines 9-24 (tau 1 and > 1, subsampled anchors); the stratified sampler; training learns, freezes the gate, and lowers `L_unc` relative to CE alone |
 | `test_pipeline.py` | the conformal stage and its command line on a synthetic cache, including several alphas and the pilot metrics |
