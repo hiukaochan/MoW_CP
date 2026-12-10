@@ -73,6 +73,10 @@ def main():
                     'to be fixed without looking at calibration or test data.')
         eps = a.eps
 
+    if frozen.get('gate_algo') == 'A2' and any(t != frozen['tau'] for t in a.tau):
+        log.warning(f"the gate was trained (Alg. A2) with tau = {frozen['tau']}; other values of --tau are "
+                    'an ablation, since tau belongs to the fitted configuration (Assumption 1).')
+
     cache = np.load(os.path.join(out, 'cache.npz'))
     df = run(cache, alphas, a.tau, eps, a.reps, a.seed, cal_rule=frozen.get('cal_rule', 'eq8'))
     names = {k: t for k, t in enumerate(cache['tasks'])}
