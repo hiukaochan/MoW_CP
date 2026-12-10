@@ -28,6 +28,10 @@ GROUPS = [
     (None, [('Ours', 'ours')]),
 ]
 MOW_RUNS = {'mow_m5', 'mow_m10', 'ours'}
+STATIC = {m for _, m in GROUPS[0][1]}
+ROUTE_TEXT = {'gate': "the head of the gate's top task",
+              'conf': 'the head whose softmax is most confident (no gate)',
+              'joint': 'the argmax of one softmax over all heads (no gate)'}
 SHORT = {'SUN397': 'SUN397', 'Cars': 'Cars', 'RESISC45': 'RESISC45', 'EuroSAT': 'EuroSAT', 'SVHN': 'SVHN',
          'GTSRB': 'GTSRB', 'MNIST': 'MNIST', 'DTD': 'DTD'}
 
@@ -45,8 +49,20 @@ def load_scores(root, method, seed):
     return evaluate.from_cache(path) if method in MOW_RUNS else evaluate.load(os.path.dirname(path))
 
 
-def collect(root, tasks, seeds, methods):
-    """Long frame: one row per (method, seed) with acc_<task>, true_<task>, Avg, AvgTrue, Fairness."""
+def load_canon(ckpt_root, model, tasks):
+    """evaluate.head_canon of the task heads, or None when a head file is missing."""
+    from utils import torch_load
+    paths = [os.path.join(ckpt_root, model, f'head_{t}.pt') for t in tasks]
+    if not all(os.path.exists(p) for p in paths):
+        return None
+    return evaluate.head_canon([torch_load(p).weight.detach().float().cpu() for p in paths])
+
+
+def collect(root, tasks, seeds, methods, static_route='gate', canon=None):
+    """Long frame: one row per (method, seed) with acc_<task>, true_<task>, Avg, AvgTrue, Fairness.
+
+    Static merges are scored with `static_route` (evaluate.py: gate, conf or joint); the other rows with the gate.
+    A static run saved before the gate-free fields existed is skipped when `static_route` is not 'gate'."""
     rows = []
     for seed in seeds:
         ref = load_scores(root, 'individual', seed)
@@ -54,11 +70,15 @@ def collect(root, tasks, seeds, methods):
             s = load_scores(root, method, seed)
             if s is None:
                 continue
-            row = dict(method=method, seed=seed)
-            summ = evaluate.summary(s, tasks)
+            key = f'acc_{static_route}' if method in STATIC and static_route != 'gate' else 'acc'
+            summ = evaluate.summary(s, tasks, canon)
+            if key not in summ['Avg']:
+                print(f'skipping {method} seed {seed}: no {key} (scored before gate-free routing was saved)')
+                continue
+            row = dict(method=method, seed=seed, route=key[4:] or 'gate')
             for t in tasks:
-                row[f'acc_{t}'], row[f'true_{t}'] = summ[t]['acc'], summ[t]['acc_true']
-            row['Avg'], row['AvgTrue'] = summ['Avg']['acc'], summ['Avg']['acc_true']
+                row[f'acc_{t}'], row[f'true_{t}'] = summ[t][key], summ[t]['acc_true']
+            row['Avg'], row['AvgTrue'] = summ['Avg'][key], summ['Avg']['acc_true']
             if ref is not None:
                 row['Fairness'], per_task = fairness(s, ref, len(tasks))
                 for t, f in zip(tasks, per_task):
@@ -172,10 +192,16 @@ def main(argv=None):
     ap.add_argument('--tasks', type=lambda s: s.split(','), default=config.TASKS)
     ap.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2, 3, 4])
     ap.add_argument('--out-root', default=os.path.join(config.ROOT, 'outputs'))
+    ap.add_argument('--static-route', default='conf', choices=list(ROUTE_TEXT),
+                    help='how static merges pick the head: gate (Alg. A gate), conf or joint (gate-free softmax argmax)')
+    ap.add_argument('--ckpt-root', default=config.CKPT_ROOT, help='for the heads: identical heads count as one task')
     a = ap.parse_args(argv)
     root = os.path.join(a.out_root, a.model)
     methods = [m for _, rows in GROUPS for _, m in rows]
-    df = collect(root, a.tasks, a.seeds, methods + ['individual'])
+    canon = load_canon(a.ckpt_root, a.model, a.tasks)
+    if canon is not None and len(set(canon)) < len(canon):
+        print('identical heads: ' + ', '.join(f'{a.tasks[k]} = {a.tasks[c]}' for k, c in enumerate(canon) if c != k))
+    df = collect(root, a.tasks, a.seeds, methods + ['individual'], a.static_route, canon)
     if df.empty:
         raise SystemExit(f'no results under {root}')
     df.to_csv(os.path.join(root, 'table_long.csv'), index=False)
@@ -189,8 +215,9 @@ def main(argv=None):
     summary.to_csv(os.path.join(root, 'table.csv'))
     md = markdown(mean, sd, cols, headers, best, n)
     with open(os.path.join(root, 'table.md'), 'w') as f:
-        f.write(f'Accuracy (%) with the head of the gate\'s top task, and Fairness (FairMerging F(D), mean over tasks), '
-                f'{a.model}, mean ± sd over seeds {a.seeds}.\n\n{md}\n')
+        f.write(f'Accuracy (%): static merges with {ROUTE_TEXT[a.static_route]}, the other rows with '
+                f'{ROUTE_TEXT["gate"]}; Fairness (FairMerging F(D), mean over tasks); {a.model}, mean ± sd over seeds '
+                f'{a.seeds}.\n\n{md}\n')
     with open(os.path.join(root, 'table.tex'), 'w') as f:
         f.write(latex(mean, sd, cols, a.tasks, best))
     figure(mean, sd, cols, headers, best, os.path.join(root, 'table.png'), f'Accuracy (%) — {a.model}')

@@ -64,7 +64,15 @@ def mow_args(model, ckpt_root, data_location, device):
 
 def load_pretrained_encoder(ckpt_root, model):
     from utils import torch_load
-    return torch_load(os.path.join(ckpt_root, model, 'zeroshot.pt'))
+    encoder = torch_load(os.path.join(ckpt_root, model, 'zeroshot.pt'))
+    # the pickled train transform predates torchvision's `antialias` attribute, which newer versions read in
+    # forward(); the transforms get PIL images, which are always antialiased, so None changes nothing
+    from torchvision import transforms as T
+    for name in ('train_preprocess', 'val_preprocess'):
+        for t in getattr(getattr(encoder, name, None), 'transforms', []):
+            if isinstance(t, (T.Resize, T.RandomResizedCrop)) and 'antialias' not in t.__dict__:
+                t.antialias = None
+    return encoder
 
 
 def load_finetuned_state_dict(ckpt_root, model, task):
