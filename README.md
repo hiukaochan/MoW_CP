@@ -101,6 +101,100 @@ python src/main_conformal.py --run smoke
 
 `--static adamergingpp` and `adamerging` train the layer-wise coefficients on unlabeled D_fit batches; `task_arithmetic`, `ties` and `weight_average` need no data. `--static authors_ckpt` loads Mixture_of_Weights' `lw_adamergingpp.pth`; that file was fitted on the full test sets, so Assumption 1 fails and the run logs a warning.
 
+## Comparison table (merging baselines)
+
+`scripts/run_table.sh` rebuilds the comparison table for one backbone. The rows are:
+
+- static merges: Traditional MTL, Weight Averaging, Fisher, RegMean, Task Arithmetic, Ties, AdaMerging, AdaMerging++;
+- dynamic merges: SMILE, WEMoE, E-WEMoE, MINGLE, FREE-Merging;
+- MoW m = 5, MoW m = 10, and Ours (m = 10, A2 gate).
+
+The columns are per-task accuracy, Avg ↑ and Fairness ↓, each as mean ± sd over seeds.
+
+```bash
+bash scripts/run_table.sh                                     # ViT-B-32, seeds 0-4, every row
+MODEL=ViT-L-14 bash scripts/run_table.sh
+LIMIT=200 SEEDS=0 OUT=outputs_smoke bash scripts/run_table.sh   # plumbing check: 200 images per task, a few steps
+SEEDS="0" METHODS="task_arithmetic smile" MOW="" bash scripts/run_table.sh   # a subset
+```
+
+Environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MODEL` | `ViT-B-32` | backbone |
+| `SEEDS` | `0 1 2 3 4` | seeds |
+| `OUT` | `outputs` | output root |
+| `METHODS` | every baseline | which baselines to run |
+| `MOW` | `mow_m5 mow_m10 ours` | which MoW-style runs to run |
+| `DEVICE` | `cuda:0` | compute device |
+| `MERGE_DEVICE` | `cuda` | where the merges keep their parameter copies |
+| `LIMIT` | unset | images per task, for a smoke run |
+
+The script runs these steps for each seed, skipping any step whose output already exists:
+
+1. Train the gates `A` and `A2` once (`main_fit.py --gate-only --gate-ckpt $OUT/$MODEL/gates/s<seed>_<algo>.pt`).
+2. Run MoW m = 5, MoW m = 10 and Ours through `main_fit.py` + `main_forward.py`. They reuse the saved gate (`--gate-ckpt`) and the AdaMerging++ coefficients of `mow_m5` (`--static-from`).
+3. Run each baseline with `src/main_baseline.py --method <name>`.
+4. Write the table with `src/main_table.py`.
+
+Outputs, under `$OUT/$MODEL/`:
+
+| Path | Contents |
+|---|---|
+| `table.md`, `table.tex`, `table.png`, `table.csv` | the table. Bold marks the best entry and underline the second best; ties share the mark |
+| `table_long.csv` | one row per method, seed and column |
+| `table_true_head.md` | sanity table: accuracy with the true task's head, including the `individual` (fine-tuned) row |
+| `<method>/s<seed>/scores.npz`, `metrics.json`, `log.txt` | per-sample route, correctness and true-head cross-entropy |
+| `mow_m5_s<seed>/`, `mow_m10_s<seed>/`, `ours_s<seed>/` | standard MoW-CP runs; the table reads their `cache.npz` (test rows) |
+
+**One protocol for every row.**
+
+- **Same split.** Each seed's split is `splits.make_split` with `--cal-rule half`, exactly as in `main_fit.py`.
+- **Fitting data.** A method that needs data sees only D_fit (10% of the pooled test sets). It uses labels only if the paper does.
+- **Scoring.** Every row is scored on the same D_test.
+- **Accuracy and routing.** The head comes from the gate's top task. Every baseline and both MoW rows use the plain cross-entropy gate (Alg. A) of the same seed; Ours uses its A2 gate. A sample counts as correct only if it is routed to its own task and that head predicts its label.
+- **Fairness.** Fairness follows FairMerging (OpenReview BOeTJbY5Af, Eq. 4–5). Within task k, each class `a` is a subgroup:
+  - `E(a) = CE(merged; D_a) − CE(θ_k; D_a)`, both with task k's own head, where `θ_k` is the fine-tuned model (the `individual` run);
+  - `F(D_k) = max_a E(a) − min_a E(a)`;
+  - the column is the mean of `F(D_k)` over the 8 tasks, then mean ± sd over seeds.
+
+### Baseline settings
+
+Each method is ported from its official code, with that code's default hyperparameters (all are flags of `main_baseline.py`).
+
+| Row | Ported from | Settings | Data from D_fit |
+|---|---|---|---|
+| Weight Averaging, Task Arithmetic, Ties | `static_merge.py` | λ = 0.3; Ties keeps the top 20% | none |
+| AdaMerging, AdaMerging++ | `static_merge.adamerging` | layer-wise, entropy loss, 500 steps, batch 16. AdaMerging++ reuses `mow_m5`'s fit when present (`--reuse-static auto`) | unlabeled |
+| Fisher Merging | FusionBench `clip_fisher_merging` | 256 examples per task; the expected Fisher is taken over the model's own predictions; each model's Fisher is normalised by its global norm | unlabeled |
+| RegMean | FusionBench `clip_regmean` | 256 examples per task; Gram matrices of the Linear-layer inputs (the attention in-projection is split into q, k, v), off-diagonal ratio 0.95; other parameters are averaged | unlabeled |
+| Traditional MTL | task_vectors `finetune.py` recipe | joint fine-tuning over the 8 tasks with frozen zero-shot heads: AdamW lr 1e-5, wd 0.1, cosine schedule with 500 warm-up steps, 2000 steps, batch 128 | labeled |
+| WEMoE | FusionBench `we_moe` | Task Arithmetic (λ = 0.3) outside the MLPs; each MLP becomes a weight-ensembling MoE with a depth-2 router per layer; the routers are trained by test-time entropy minimisation, 1000 steps, Adam lr 1e-4, batch 16 per task | unlabeled |
+| E-WEMoE | FusionBench sparse WEMoE | as WEMoE, with task vectors pruned to 10% (per-tensor magnitude) and one router shared across layers | unlabeled |
+| SMILE | FusionBench `smile_upscaling` | every Linear layer (including q, k, v and the output projection) gets SVD experts with gate_k = 16, k = 32, top-1 per token; no training | none |
+| MINGLE | official repository (arXiv 2505.11883) | tasks arrive in a seeded random order. Per task: LoRA experts of rank 64; distillation from the fine-tuned model at T = 2, 50 steps, lr 1e-4, batch 16, on 5 images per class; null-space gate projection with γ = 1, β = 0.99 and a subspace of size 3 | labels only to pick 5 images per class; the loss uses the fine-tuned model's outputs |
+| FREE-Merging | official ViT code | FFT high-pass filter on the task vectors (filter ratio 0.7), scaling 0.5, lightweight experts keeping the top 1% | none |
+
+Where the ports differ from the papers, and why:
+
+- **Less data.** Every data-dependent method sees only D_fit, which is less data than the papers use. Their numbers can therefore fall below the published ones, while data-free rows (Task Arithmetic, Ties, Weight Averaging, SMILE) should match.
+- **Sample-wise inference.** WEMoE, E-WEMoE and MINGLE compute routing weights per sample at test time, not averaged over the batch, so a mixed-task batch is handled correctly.
+- **FREE-Merging's router.** FREE-Merging's router is not released; our Alg. A gate picks the expert.
+- **SMILE's output projection.** SMILE also upscales the visual output projection (`proj`). FusionBench does this through the HF model, in which `proj` is a Linear layer.
+- **MINGLE's projection.** The MINGLE null-space projection is computed with a thin SVD. It is exactly equal to the official full-basis projection (tested).
+- **Attention layout.** open_clip's attention is replaced by an equivalent explicit module, so per-layer hooks and experts reach q, k, v and the output projection. Equivalence with the stock layer is tested for both batch-first and sequence-first blocks; `open_clip_torch==2.0.2`, used on the server, has sequence-first blocks.
+
+**ViT-L/14.** Put its task_vectors checkpoints (`zeroshot.pt`, the 8 `<Task>/finetuned.pt` and the `head_<Task>.pt`) under `<ckpt-root>/ViT-L-14/`; they are on the Drive linked in Setup. A missing head is built from the CLIP text encoder, which needs the image-folder datasets in `--data-location` for the class names. Use the merge device for the K+1 copies only if memory allows: `MERGE_DEVICE=cpu` is slower but safe for ViT-L/14.
+
+`main_fit.py` flags used by the table:
+
+| Flag | Meaning |
+|---|---|
+| `--gate-ckpt PATH` | load the gate from PATH if it exists; otherwise train it and save it there. A checkpoint trained for a different task list, seed, algorithm or D_fit is rejected |
+| `--gate-only` | stop after the gate |
+| `--static-from PATH` | reuse the static merge of another run's `predictor.pt` when its split, tasks, model and `--static` match |
+
 ## Spec to code
 
 | Spec | Code |
@@ -163,7 +257,7 @@ The pilot departs from `experiment.pdf` in two deliberate ways:
 ## Tests
 
 ```bash
-python -m pytest tests -q          # about 20 s on CPU, no data or checkpoints needed
+python -m pytest tests -q          # about 3 min on CPU, no data or checkpoints needed
 ```
 
 | File | Checks |
@@ -176,3 +270,5 @@ python -m pytest tests -q          # about 20 s on CPU, no data or checkpoints n
 | `test_static_merge.py` | the static merges on a toy model, including AdaMerging and AdaMerging++ on fit batches |
 | `test_gating_unc.py` | Alg. A2: SoftWQ solves Eq. (10), tends to the hard weighted quantile and to the split-CP quantile, and has the implicit gradient (checked by finite differences) and none to the weights; `uncertainty_loss` and its gradient equal a literal transcription of lines 9-24 (tau 1 and > 1, subsampled anchors); the stratified sampler; training learns, freezes the gate, and lowers `L_unc` relative to CE alone |
 | `test_pipeline.py` | the conformal stage and its command line on a synthetic cache, including several alphas and the pilot metrics |
+| `test_baselines.py` | the explicit attention module equals open_clip's in both block layouts; each baseline against a closed form:<br>- uniform Fisher and identity Grams (RegMean) give the average;<br>- WEMoE and E-WEMoE with zero routers give Task Arithmetic;<br>- a dense SMILE expert gives the fine-tuned model;<br>- MINGLE's thin projection equals the full one;<br>- FREE's masks match the official code;<br>- MTL trains only the visual tower;<br>- every per-sample method is sample-wise on batch-first and sequence-first towers |
+| `test_fairness.py` | FairMerging `F(D)` by hand, cross-entropy from log-probabilities, and the table on fake baseline and MoW runs, including shared marks for ties |
