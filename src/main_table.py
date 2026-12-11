@@ -29,6 +29,11 @@ GROUPS = [
 ]
 MOW_RUNS = {'mow_m5', 'mow_m10', 'ours'}
 STATIC = {m for _, m in GROUPS[0][1]}
+# Methods with no component that picks the task: their papers score each dataset with its own head (the true
+# task).  Without that oracle the merged model picks the head itself (--static-route).  This covers the static
+# merges and the dynamic merges whose router only mixes expert weights.  FREE-Merging's router assigns the
+# task (argmax R(x), Alg. 1), and the MoW rows have a gate, so those keep the gate.
+SELF_ROUTED = STATIC | {'smile', 'wemoe', 'ewemoe', 'mingle'}
 ROUTE_TEXT = {'gate': "the head of the gate's top task",
               'conf': 'the head whose softmax is most confident (no gate)',
               'joint': 'the argmax of one softmax over all heads (no gate)'}
@@ -61,7 +66,7 @@ def load_canon(ckpt_root, model, tasks):
 def collect(root, tasks, seeds, methods, static_route='gate', canon=None):
     """Long frame: one row per (method, seed) with acc_<task>, true_<task>, Avg, AvgTrue, Fairness.
 
-    Static merges are scored with `static_route` (evaluate.py: gate, conf or joint); the other rows with the gate.
+    SELF_ROUTED methods are scored with `static_route` (evaluate.py: gate, conf or joint); the other rows with the gate.
     A static run saved before the gate-free fields existed is skipped when `static_route` is not 'gate'."""
     rows = []
     for seed in seeds:
@@ -70,7 +75,7 @@ def collect(root, tasks, seeds, methods, static_route='gate', canon=None):
             s = load_scores(root, method, seed)
             if s is None:
                 continue
-            key = f'acc_{static_route}' if method in STATIC and static_route != 'gate' else 'acc'
+            key = f'acc_{static_route}' if method in SELF_ROUTED and static_route != 'gate' else 'acc'
             summ = evaluate.summary(s, tasks, canon)
             if key not in summ['Avg']:
                 print(f'skipping {method} seed {seed}: no {key} (scored before gate-free routing was saved)')
@@ -193,7 +198,8 @@ def main(argv=None):
     ap.add_argument('--seeds', type=int, nargs='+', default=[0, 1, 2, 3, 4])
     ap.add_argument('--out-root', default=os.path.join(config.ROOT, 'outputs'))
     ap.add_argument('--static-route', default='conf', choices=list(ROUTE_TEXT),
-                    help='how static merges pick the head: gate (Alg. A gate), conf or joint (gate-free softmax argmax)')
+                    help='how the SELF_ROUTED methods (static merges, SMILE, WEMoE, E-WEMoE, MINGLE) pick the head: '
+                         'gate (Alg. A gate), conf or joint (gate-free softmax argmax)')
     ap.add_argument('--ckpt-root', default=config.CKPT_ROOT, help='for the heads: identical heads count as one task')
     a = ap.parse_args(argv)
     root = os.path.join(a.out_root, a.model)
@@ -215,7 +221,8 @@ def main(argv=None):
     summary.to_csv(os.path.join(root, 'table.csv'))
     md = markdown(mean, sd, cols, headers, best, n)
     with open(os.path.join(root, 'table.md'), 'w') as f:
-        f.write(f'Accuracy (%): static merges with {ROUTE_TEXT[a.static_route]}, the other rows with '
+        f.write(f'Accuracy (%): static merges, SMILE, WEMoE, E-WEMoE and MINGLE with {ROUTE_TEXT[a.static_route]}, '
+                f'FREE-Merging, MoW and Ours with '
                 f'{ROUTE_TEXT["gate"]}; Fairness (FairMerging F(D), mean over tasks); {a.model}, mean ± sd over seeds '
                 f'{a.seeds}.\n\n{md}\n')
     with open(os.path.join(root, 'table.tex'), 'w') as f:
