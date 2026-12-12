@@ -3,8 +3,10 @@
 python src/main_baseline.py --model ViT-B-32 --seed 0 --method task_arithmetic
 
 The split is `splits.make_split` with the same seed, rule and limit as main_fit.py, so every method
-sees the D_fit / D_test of the MoW run of that seed.  The head of each test image is picked by the
-plain cross-entropy gate of the seed (`--gate-ckpt`, written by `main_fit.py --gate-only`).  Writes
+sees the D_fit / D_test of the MoW run of that seed.  The head of each test image is picked by a gate of
+the seed (`--gate-ckpt`, written by `main_fit.py --gate-only`): the plain cross-entropy gate (Alg. A) for every
+method, FREE-Merging included (its router picks the expert too).  `--gate-algo A2` is for ablations only: A2 is
+the conformally trained gate of our method.  Writes
 <out-root>/<model>/<method>/s<seed>/{scores.npz, metrics.json, log.txt}.  Settings are those of each
 method's official code (see README, "Baselines").
 
@@ -41,7 +43,9 @@ def parse(argv=None):
     ap.add_argument('--method', required=True, choices=METHODS)
     ap.add_argument('--cal-rule', default='half', choices=CAL_RULES)
     ap.add_argument('--limit-per-task', type=int, default=None)
-    ap.add_argument('--gate-ckpt', default=None, help='default: <out-root>/<model>/gates/s<seed>_A.pt')
+    ap.add_argument('--gate-algo', default=None, choices=['A', 'A2'],
+                    help='gate that routes the test images (default A; A2 is our conformally trained gate, ablation only)')
+    ap.add_argument('--gate-ckpt', default=None, help='default: <out-root>/<model>/gates/s<seed>_<gate-algo>.pt')
     ap.add_argument('--out', default=None, help='default: <out-root>/<model>/<method>/s<seed>')
     ap.add_argument('--eval-batch-size', type=int, default=64)
     # Task Arithmetic / TIES (task_vectors, ties-merging, as in static_merge.py)
@@ -73,8 +77,10 @@ def parse(argv=None):
     ap.add_argument('--wemoe-init-lambda', type=float, default=0.3)
     ap.add_argument('--ewemoe-prune-ratio', type=float, default=0.9)
     # SMILE (FusionBench examples/smile_upscaling/clip-vit-base-patch32.sh)
-    ap.add_argument('--smile-gate-k', type=int, default=16)
-    ap.add_argument('--smile-k', type=int, default=32)
+    # FusionBench's default config (config/method/smile_upscaling/smile_upscaling.yaml: gate_k 1, k 128); the SMILE
+    # paper's ViT-B/32 rows use (16, 32) and (16, 128)
+    ap.add_argument('--smile-gate-k', type=int, default=1)
+    ap.add_argument('--smile-k', type=int, default=128)
     ap.add_argument('--smile-top-k', type=int, default=1)
     # MINGLE (official config/method/mingle/mingle.yaml)
     ap.add_argument('--mingle-rank', type=int, default=64)
@@ -92,16 +98,17 @@ def parse(argv=None):
     return ap.parse_args(argv)
 
 
-def loader(ds, rows_task, rows_local, batch_size, shuffle, a, seed=0, drop_last=False):
+def loader(ds, rows_task, rows_local, batch_size, shuffle, a, seed=0, drop_last=False, per_task=False):
     gen = torch.Generator().manual_seed(seed)
+    workers = a.fit_workers if per_task and a.fit_workers is not None else a.num_workers
     return DataLoader(PooledDataset(ds, rows_task, rows_local), batch_size=batch_size, shuffle=shuffle,
-                      num_workers=a.num_workers, generator=gen if shuffle else None, drop_last=drop_last)
+                      num_workers=workers, generator=gen if shuffle else None, drop_last=drop_last)
 
 
 def fit_loaders(dss, task, local, fit, K, batch_size, a):
     """One shuffled loader per task over U_k (D_fit of task k)."""
-    return [loader(dss, task[fit & (task == k)], local[fit & (task == k)], batch_size, True, a, seed=a.seed * 100 + k)
-            for k in range(K)]
+    return [loader(dss, task[fit & (task == k)], local[fit & (task == k)], batch_size, True, a, seed=a.seed * 100 + k,
+                   per_task=True) for k in range(K)]
 
 
 @torch.no_grad()
@@ -116,7 +123,8 @@ def gate_probs(a, dss, task, local, fit, test, K, log):
             return z['p']
     assert os.path.exists(path), f'{path} is missing: run main_fit.py --gate-only --gate-ckpt {path} first'
     saved = torch.load(path, map_location='cpu', weights_only=False)
-    assert saved['tasks'] == a.tasks and saved['seed'] == a.seed and saved['gate_algo'] == 'A'
+    assert saved['tasks'] == a.tasks and saved['seed'] == a.seed and saved['gate_algo'] == a.gate_algo, \
+        f"{path}: gate {saved['gate_algo']} of seed {saved['seed']}, expected {a.gate_algo} of seed {a.seed}"
     assert np.array_equal(saved['fit_rows'], np.flatnonzero(fit)), f'{path}: D_fit differs from this split'
     gate = GatingNet(num_task=K, config=saved['gate_config'])
     gate.load_state_dict(saved['gate_state'])
@@ -139,7 +147,8 @@ def static_features(encoder, state, device):
 
 def main(argv=None):
     a = parse(argv)
-    a.gate_ckpt = a.gate_ckpt or os.path.join(a.out_root, a.model, 'gates', f's{a.seed}_A.pt')
+    a.gate_algo = a.gate_algo or 'A'
+    a.gate_ckpt = a.gate_ckpt or os.path.join(a.out_root, a.model, 'gates', f's{a.seed}_{a.gate_algo}.pt')
     out = a.out or os.path.join(a.out_root, a.model, a.method, f's{a.seed}')
     os.makedirs(out, exist_ok=True)
     log = config.create_log(out, 'log.txt')
@@ -199,6 +208,7 @@ def main(argv=None):
                 log.info(f'adamergingpp: reusing the AdaMerging++ merge of {reuse}')
         if state is None:
             tvs = static_merge.task_vectors(ptm, fts, ties_trim=m == 'adamergingpp', K=a.ties_k)
+            fts.clear()  # not needed after this: frees K fine-tuned copies (~11 GB for ViT-L-14)
             lds = fit_loaders(dss, task, local, fit, K, a.adamerging_batch_size, a)
             state = static_merge.adamerging(copy.deepcopy(encoder), ptm, tvs, heads, lds, steps=a.adamerging_steps,
                                             device=dev, merge_device=a.merge_device, log=log)
@@ -241,7 +251,8 @@ def main(argv=None):
             rows_k = fit_rows[task[fit_rows] == k]
             pick = mingle.seed_subset(_labels(dss[k], local[rows_k]), a.mingle_per_class, rng)
             sel = rows_k[np.array(sorted(pick))]
-            seed_loaders.append(loader(dss, task[sel], local[sel], a.mingle_batch_size, True, a, seed=a.seed * 100 + k))
+            seed_loaders.append(loader(dss, task[sel], local[sel], a.mingle_batch_size, True, a, seed=a.seed * 100 + k,
+                                       per_task=True))
         order = mingle.task_order(K, a.seed)
         extra['order'] = [a.tasks[k] for k in order]
         log.info(f'mingle: task order {extra["order"]}')
@@ -260,7 +271,8 @@ def main(argv=None):
     del fts
     scores = evaluate.run(features, heads, test_loader, P, dev, desc=f'Eval {m}')
     metrics = evaluate.save(out, scores, a.tasks, dict(method=m, seed=a.seed, model=a.model, fit_seconds=fit_seconds,
-                                                       seconds=time.time() - t0, args=vars(a), **extra))
+                                                       seconds=time.time() - t0, gate_algo=a.gate_algo, args=vars(a),
+                                                       **extra))
     log.info(f"{m}: avg accuracy {metrics['Avg']['acc']:.2f} (gate head), {metrics['Avg']['acc_true']:.2f} (true head)")
 
 

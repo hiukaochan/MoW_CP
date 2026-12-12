@@ -8,7 +8,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 import evaluate  # noqa: E402
 import main_table  # noqa: E402
-from fairness import fairness, task_fairness  # noqa: E402
+from fairness import accuracy_entropy, fairness, task_fairness  # noqa: E402
 
 
 def _scores(task, label, ce, route=None, correct=None):
@@ -28,6 +28,17 @@ def test_task_fairness_by_hand():
     mean, per = fairness(merged, ref, 2)
     assert mean == pytest.approx(1.75) and per == pytest.approx([1.5, 2.0])
     assert fairness(ref, ref, 2)[0] == 0
+
+
+def test_accuracy_entropy_by_hand():
+    assert accuracy_entropy([70.0] * 8) == pytest.approx(1)          # equal accuracies
+    assert accuracy_entropy([90.0, 0.0, 0.0]) == pytest.approx(0)    # 0 log 0 = 0
+    # pi = (3/4, 1/4): H = (3/4 log 4/3 + 1/4 log 4) / log 2 = 2 - 3/4 log2(3)
+    assert accuracy_entropy([75.0, 25.0]) == pytest.approx(2 - 0.75 * np.log2(3))
+    assert accuracy_entropy([0.6, 0.2]) == pytest.approx(accuracy_entropy([75.0, 25.0]))  # scale-free
+    assert accuracy_entropy([90, 80, 70]) > accuracy_entropy([100, 80, 60])
+    for undefined in ([0.0, 0.0], [50.0, np.nan], [50.0]):
+        assert np.isnan(accuracy_entropy(undefined))
 
 
 def test_scores_from_logprobs():
@@ -74,10 +85,16 @@ def test_table_on_fake_runs(tmp_path):
     for f in ["table.csv", "table.md", "table.tex", "table.png", "table_long.csv", "table_true_head.md"]:
         assert (root / f).exists(), f
     md = (root / "table.md").read_text()
-    assert "**100.00 ± 0.00**" in md  # Ours is exact on the fake cache: best Avg in bold
+    assert "**100.00 ± 0.0**" in md  # Ours is exact on the fake cache: best Avg in bold
     long = __import__("pandas").read_csv(root / "table_long.csv")
     assert set(long.method) == {"individual", "task_arithmetic", "smile", "free", "ours"}
     assert (long[long.method == "individual"].Fairness == 0).all()
+    assert np.allclose(long.Entropy, [100 * accuracy_entropy(r) for r in long[["acc_A", "acc_B"]].to_numpy()])
+    assert "| H_fair (%) ↑ |" in md
+    ours = [r for r in md.splitlines() if r.startswith("| Ours")][0].split(" | ")
+    assert ours[-2] == "**100.00 ± 0.0**"  # equal accuracies
+    tex = [r for r in (root / "table.tex").read_text().splitlines() if "textbf{Ours}" in r]
+    assert tex[0].count("&") == len(tasks) + 3
 
 
 if __name__ == "__main__":
@@ -91,3 +108,15 @@ def test_ranks_share_ties():
     best = main_table.ranks(mean, ['Avg', 'Fairness'], lower_better=('Fairness',))
     assert best['Avg'] == ({'a', 'b'}, {'c'})
     assert best['Fairness'] == ({'a'}, {'b', 'c'})
+
+
+def test_cell_decimals():
+    import pandas as pd
+    mean, sd = pd.DataFrame({'Avg': [88.711]}, index=['a']), pd.DataFrame({'Avg': [0.313]}, index=['a'])
+    none = {'Avg': (set(), set())}
+    assert main_table.cell(mean, sd, 'a', 'Avg', none, 'md') == '88.71 ± 0.3'  # mean: 2 decimals, sd: 1
+    assert main_table.cell(mean, sd, 'a', 'Avg', none, 'tex') == r'88.71{\scriptsize$\pm$0.3}'
+    one_seed = sd * np.nan
+    assert main_table.cell(mean, one_seed, 'a', 'Avg', none, 'md') == '88.71'  # one seed: no sd
+    assert main_table.cell(mean, one_seed, 'a', 'Avg', none, 'tex') == '88.71'
+    assert main_table.cell(mean, sd, 'missing', 'Avg', none, 'tex') == ''      # no result: blank

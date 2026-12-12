@@ -27,6 +27,12 @@ def default_device():
     return 'cpu'
 
 
+# MOW_TF32=1: TF32 matrix products, ~1.9x faster on ViT-L-14.  Against FP32 on 2048 test images (MoW m=5, seed 0):
+# the same gate routes, and the same top class on >= 99.85 % of images for every head.  Off by default.
+if os.environ.get('MOW_TF32') == '1':
+    torch.set_float32_matmul_precision('high')
+
+
 def add_common_args(ap):
     ap.add_argument('--run', default='default', help='name of the run directory under --out-root')
     ap.add_argument('--out-root', default=os.path.join(ROOT, 'outputs'))
@@ -38,6 +44,9 @@ def add_common_args(ap):
     ap.add_argument('--device', default=default_device())
     ap.add_argument('--batch-size', type=int, default=32)
     ap.add_argument('--num-workers', type=int, default=4)
+    ap.add_argument('--fit-workers', type=int, default=None,
+                    help='workers of each of the K per-task fit loaders (default --num-workers); 0 for ViT-L-14, '
+                         'where K x 4 workers forked from a ~25 GB process exhaust the RAM')
     return ap
 
 

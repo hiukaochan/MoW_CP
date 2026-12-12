@@ -91,10 +91,16 @@ class LoRAMoE(nn.Module):
         if self.batch_reduce:
             g = g.mean(dim=0, keepdim=True)                       # (1, E)
         out = self.base(x)
-        for e, expert in enumerate(self.experts):
-            w = g[:, e].view(-1, 1, 1) if self.batch_first else g[:, e].view(1, -1, 1)
-            out = out + w * expert(x)
-        return out
+        if not self.experts:
+            return out
+        # sum_e w_e B_e (A_e x) = [B_1 .. B_E] (w * [A_1 x; ..; A_E x]): the same sum, but autograd keeps
+        # the rank-r projections instead of E full-width expert outputs (ViT-L-14 does not fit otherwise)
+        A = torch.cat([e.A for e in self.experts])                 # (E r, in)
+        B = torch.cat([e.B for e in self.experts], dim=1)          # (out, E r)
+        ranks = torch.tensor([e.A.shape[0] for e in self.experts], device=g.device)
+        w = torch.repeat_interleave(g, ranks, dim=1)                # (B or 1, E r)
+        w = w.unsqueeze(1) if self.batch_first else w.unsqueeze(0)
+        return out + F.linear(F.linear(x, A) * w, B)
 
     def project_gradient(self, grad, beta=0.99, gamma=1.0):
         """Adaptive soft projection away from the stored input subspace U (official `project_gradient`)."""
