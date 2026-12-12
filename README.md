@@ -109,7 +109,7 @@ python src/main_conformal.py --run smoke
 - dynamic merges: SMILE, WEMoE, E-WEMoE, MINGLE, FREE-Merging;
 - MoW m = 5, MoW m = 10, and Ours (m = 10, A2 gate).
 
-The columns are per-task accuracy, Avg ↑ and Fairness ↓, each as mean ± sd over seeds.
+The columns are per-task accuracy, Avg ↑, H_fair (%) ↑ and Fairness ↓, each as mean ± sd over seeds. Means are printed with 2 decimals and sds with 1; the csv files keep full precision. A row without results is blank, and a row with one seed has no sd.
 
 ```bash
 bash scripts/run_table.sh                                     # ViT-B-32, seeds 0-4, every row
@@ -143,6 +143,7 @@ Outputs, under `$OUT/$MODEL/`:
 | Path | Contents |
 |---|---|
 | `table.md`, `table.tex`, `table.png`, `table.csv` | the table. Bold marks the best entry and underline the second best; ties share the mark |
+| `table_paper.pdf`, `table_paper.png` | `table.tex` compiled (needs `pdflatex`; skipped without it) |
 | `table_long.csv` | one row per method, seed and column |
 | `table_true_head.md` | sanity table: accuracy with the true task's head, including the `individual` (fine-tuned) row |
 | `<method>/s<seed>/scores.npz`, `metrics.json`, `log.txt` | per-sample route, correctness and true-head cross-entropy |
@@ -156,6 +157,9 @@ Outputs, under `$OUT/$MODEL/`:
 - **Accuracy and routing.** A sample counts as correct only if it is routed to its own task and that head predicts its label. Who picks the task depends on the method (`main_table.py --static-route`, default `conf`):
   - **No task-picking component** (the static merges, SMILE, WEMoE, E-WEMoE, MINGLE): their papers score each dataset with its own head, i.e. they are given the true task, and their routers at most mix expert weights. Without that oracle, the merged model picks the head itself: each head's logits go through their own softmax, and the head with the largest top probability wins (`conf`). The SVHN and MNIST heads are identical (same ten digits and templates), so a route to either counts as the same task.
   - **A task router** (FREE-Merging, whose router assigns the task by `argmax R(x)`; MoW m = 5 and m = 10): the plain cross-entropy gate (Alg. A) of the same seed picks the expert and the head. Ours uses its A2 gate.
+- **H_fair.** The normalized entropy of the task-wise accuracies, `H_fair = −(1/log K) Σ_k π_k log π_k` with `π_k = A_k / Σ_j A_j`:
+  - `A_k` is the accuracy printed in the table (same routing), and the metric is computed per seed, then mean ± sd over seeds;
+  - the table gives it in %: 100 means all tasks have the same accuracy. It ignores the level of the accuracies, so read it next to Avg.
 - **Fairness.** Fairness follows FairMerging (OpenReview BOeTJbY5Af, Eq. 4–5). Within task k, each class `a` is a subgroup:
   - `E(a) = CE(merged; D_a) − CE(θ_k; D_a)`, both with task k's own head, where `θ_k` is the fine-tuned model (the `individual` run);
   - `F(D_k) = max_a E(a) − min_a E(a)`;
@@ -174,7 +178,7 @@ Each method is ported from its official code, with that code's default hyperpara
 | Traditional MTL | task_vectors `finetune.py` recipe | joint fine-tuning over the 8 tasks with frozen zero-shot heads: AdamW lr 1e-5, wd 0.1, cosine schedule with 500 warm-up steps, 2000 steps, batch 128 | labeled |
 | WEMoE | FusionBench `we_moe` | Task Arithmetic (λ = 0.3) outside the MLPs; each MLP becomes a weight-ensembling MoE with a depth-2 router per layer; the routers are trained by test-time entropy minimisation, 1000 steps, Adam lr 1e-4, batch 16 per task | unlabeled |
 | E-WEMoE | FusionBench sparse WEMoE | as WEMoE, with task vectors pruned to 10% (per-tensor magnitude) and one router shared across layers | unlabeled |
-| SMILE | FusionBench `smile_upscaling` | every Linear layer (including q, k, v and the output projection) gets SVD experts with gate_k = 16, k = 32, top-1 per token; no training | none |
+| SMILE | FusionBench `smile_upscaling` | every Linear layer (including q, k, v and the output projection) gets SVD experts with gate_k = 1, k = 128 (FusionBench's default config; the paper's ViT-B/32 rows use 16, 32 and 16, 128), top-1 per token; no training | none |
 | MINGLE | official repository (arXiv 2505.11883) | tasks arrive in a seeded random order. Per task: LoRA experts of rank 64; distillation from the fine-tuned model at T = 2, 50 steps, lr 1e-4, batch 16, on 5 images per class; null-space gate projection with γ = 1, β = 0.99 and a subspace of size 3 | labels only to pick 5 images per class; the loss uses the fine-tuned model's outputs |
 | FREE-Merging | official ViT code | FFT high-pass filter on the task vectors (filter ratio 0.7), scaling 0.5, lightweight experts keeping the top 1% | none |
 

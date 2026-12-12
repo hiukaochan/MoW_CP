@@ -158,10 +158,12 @@ def main():
         merged = static_merge.ties(ptm, fts, a.scaling_coef, a.ties_k)
     elif a.static in static_merge.DATA_DEPENDENT:
         tvs = static_merge.task_vectors(ptm, fts, ties_trim=a.static == 'adamergingpp', K=a.ties_k)
+        fts.clear()  # not needed after this: frees K fine-tuned copies (~11 GB for ViT-L-14) before AdaMerging
         mow = config.mow_args(a.model, a.ckpt_root, a.data_location, a.device)
         heads = [get_classification_head(mow, t) for t in a.tasks]
         loaders = [DataLoader(PooledDataset(dss, task[fit & (task == k)], local[fit & (task == k)]),
-                              batch_size=a.adamerging_batch_size, shuffle=True, num_workers=a.num_workers)
+                              batch_size=a.adamerging_batch_size, shuffle=True,
+                              num_workers=a.num_workers if a.fit_workers is None else a.fit_workers)
                    for k in range(K)]
         merged = static_merge.adamerging(copy.deepcopy(encoder), ptm, tvs, heads, loaders,
                                          steps=a.adamerging_steps, device=a.device,

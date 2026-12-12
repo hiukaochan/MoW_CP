@@ -5,6 +5,7 @@
 #   bash scripts/run_table.sh                              # ViT-B-32, seeds 0-4, every method
 #   MODEL=ViT-L-14 bash scripts/run_table.sh
 #   SEEDS="0" METHODS="task_arithmetic smile" bash scripts/run_table.sh
+#   SEEDS="0" METHODS="" MOW=ours bash scripts/run_table.sh     # empty METHODS / MOW: none (unset: all)
 #   LIMIT=200 SEEDS=0 OUT=outputs_smoke bash scripts/run_table.sh   # quick end-to-end check
 #
 # Every step is skipped when its output exists, so the script can be re-run after an interruption.
@@ -15,11 +16,12 @@ cd "$(dirname "$0")/.."
 MODEL=${MODEL:-ViT-B-32}
 SEEDS=${SEEDS:-"0 1 2 3 4"}
 OUT=${OUT:-outputs}
-METHODS=${METHODS:-"individual weight_average task_arithmetic ties fisher regmean adamerging adamergingpp smile wemoe ewemoe mingle free mtl"}
-MOW=${MOW:-"mow_m5 mow_m10 ours"}
+METHODS=${METHODS-"individual weight_average task_arithmetic ties fisher regmean adamerging adamergingpp smile wemoe ewemoe mingle free mtl"}
+MOW=${MOW-"mow_m5 mow_m10 ours"}
 DEVICE=${DEVICE:-cuda:0}
 MERGE_DEVICE=${MERGE_DEVICE:-cuda}
 LIMIT_ARG=(); [ -n "${LIMIT:-}" ] && LIMIT_ARG=(--limit-per-task "$LIMIT")
+FIT_WORKERS_ARG=(); [ -n "${FIT_WORKERS:-}" ] && FIT_WORKERS_ARG=(--fit-workers "$FIT_WORKERS")  # 0 for ViT-L-14
 SMOKE_FIT=(); SMOKE_BASE=()
 if [ -n "${LIMIT:-}" ]; then  # a few optimisation steps only: checks the plumbing, not the numbers
   SMOKE_FIT=(--adamerging-steps 5 --gating-epochs 1)
@@ -27,7 +29,8 @@ if [ -n "${LIMIT:-}" ]; then  # a few optimisation steps only: checks the plumbi
 fi
 EPS=0.3; TAU=2
 stage() { echo "[$(date +%T)] $*"; }
-common=(--model "$MODEL" --out-root "$OUT" --device "$DEVICE" --cal-rule half ${LIMIT_ARG[@]+"${LIMIT_ARG[@]}"})
+common=(--model "$MODEL" --out-root "$OUT" --device "$DEVICE" --cal-rule half ${LIMIT_ARG[@]+"${LIMIT_ARG[@]}"}
+        ${FIT_WORKERS_ARG[@]+"${FIT_WORKERS_ARG[@]}"})
 
 for s in $SEEDS; do
   gates=$OUT/$MODEL/gates

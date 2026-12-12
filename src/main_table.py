@@ -1,23 +1,29 @@
-"""The comparison table: per-task accuracy, Avg and Fairness, mean ± sd over seeds.
+"""The comparison table: per-task accuracy, Avg, H_fair and Fairness, mean ± sd over seeds.
 
 python src/main_table.py --model ViT-B-32 [--seeds 0 1 2 3 4]
 
 Reads <out-root>/<model>/<method>/s<seed>/scores.npz (main_baseline.py) and the MoW runs
 <out-root>/<model>/{mow_m5,mow_m10,ours}_s<seed>/cache.npz (main_fit.py + main_forward.py), with
 <out-root>/<model>/individual/s<seed>/scores.npz as the fairness reference.  Accuracy uses the head
-of the gate's top task; Fairness is FairMerging's F(D) averaged over tasks (fairness.py).  Writes
-table.{csv,md,tex,png}, table_long.csv and table_true_head.md (true-head accuracy, sanity only) to
-<out-root>/<model>/.  Bold marks the best and underline the second best of each column.
+of the gate's top task; H_fair is the normalized entropy of the per-task accuracies (in %) and Fairness is
+FairMerging's F(D) averaged over tasks (both in fairness.py).  Writes
+table.{csv,md,tex,png}, table_paper.{pdf,png} (table.tex compiled, when pdflatex is installed),
+table_long.csv and table_true_head.md (true-head accuracy, sanity only) to <out-root>/<model>/.
+Bold marks the best and underline the second best of each column.  A method without results has
+blank cells; a method with one seed has no sd.
 """
 import argparse
 import os
+import shutil
+import subprocess
+import tempfile
 
 import numpy as np
 import pandas as pd
 
 import config
 import evaluate
-from fairness import fairness
+from fairness import accuracy_entropy, fairness
 
 GROUPS = [
     ('Static merging', [('Traditional MTL', 'mtl'), ('Weight Averaging', 'weight_average'), ('Fisher Merging', 'fisher'),
@@ -39,6 +45,8 @@ ROUTE_TEXT = {'gate': "the head of the gate's top task",
               'joint': 'the argmax of one softmax over all heads (no gate)'}
 SHORT = {'SUN397': 'SUN397', 'Cars': 'Cars', 'RESISC45': 'RESISC45', 'EuroSAT': 'EuroSAT', 'SVHN': 'SVHN',
          'GTSRB': 'GTSRB', 'MNIST': 'MNIST', 'DTD': 'DTD'}
+
+MEAN_DECIMALS, SD_DECIMALS = 2, 1  # as printed; the csv files keep full precision
 
 
 def scores_path(root, method, seed):
@@ -64,7 +72,7 @@ def load_canon(ckpt_root, model, tasks):
 
 
 def collect(root, tasks, seeds, methods, static_route='gate', canon=None):
-    """Long frame: one row per (method, seed) with acc_<task>, true_<task>, Avg, AvgTrue, Fairness.
+    """Long frame: one row per (method, seed) with acc_<task>, true_<task>, Avg, AvgTrue, Entropy (H_fair, %), Fairness.
 
     SELF_ROUTED methods are scored with `static_route` (evaluate.py: gate, conf or joint); the other rows with the gate.
     A static run saved before the gate-free fields existed is skipped when `static_route` is not 'gate'."""
@@ -84,6 +92,7 @@ def collect(root, tasks, seeds, methods, static_route='gate', canon=None):
             for t in tasks:
                 row[f'acc_{t}'], row[f'true_{t}'] = summ[t][key], summ[t]['acc_true']
             row['Avg'], row['AvgTrue'] = summ['Avg'][key], summ['Avg']['acc_true']
+            row['Entropy'] = 100 * accuracy_entropy([row[f'acc_{t}'] for t in tasks])
             if ref is not None:
                 row['Fairness'], per_task = fairness(s, ref, len(tasks))
                 for t, f in zip(tasks, per_task):
@@ -96,11 +105,11 @@ def collect(root, tasks, seeds, methods, static_route='gate', canon=None):
 
 def aggregate(df, cols):
     g = df.groupby('method', sort=False)[cols]
-    mean, sd, n = g.mean(), g.std(ddof=1).fillna(0.0), g.size()
+    mean, sd, n = g.mean(), g.std(ddof=1), g.size()  # sd is nan for a single seed
     return mean, sd, n
 
 
-def ranks(mean, cols, lower_better=(), decimals=2):
+def ranks(mean, cols, lower_better=(), decimals=MEAN_DECIMALS):
     """{col: (best methods, second-best methods)} among the methods present.
 
     Values are compared as printed, so methods that tie share the mark."""
@@ -113,15 +122,16 @@ def ranks(mean, cols, lower_better=(), decimals=2):
     return out
 
 
-def cell(mean, sd, method, c, best, fmt, kind):
+def cell(mean, sd, method, c, best, kind):
     if method not in mean.index or not np.isfinite(mean.loc[method, c]):
-        return '--'
+        return ''
     m, s = mean.loc[method, c], sd.loc[method, c]
+    m, s = f'{m:.{MEAN_DECIMALS}f}', f'{s:.{SD_DECIMALS}f}' if np.isfinite(s) else None
     first, second = best[c]
     if kind == 'tex':
-        txt = f'{m:{fmt}}' + r'{\scriptsize$\pm$' + f'{s:{fmt}}' + '}'
+        txt = m if s is None else m + r'{\scriptsize$\pm$' + s + '}'
         return rf'\textbf{{{txt}}}' if method in first else rf'\underline{{{txt}}}' if method in second else txt
-    txt = f'{m:{fmt}} ± {s:{fmt}}'
+    txt = m if s is None else f'{m} ± {s}'
     return f'**{txt}**' if method in first else f'<u>{txt}</u>' if method in second else txt
 
 
@@ -134,16 +144,17 @@ def markdown(mean, sd, cols, headers, best, n):
             seeds = f' ({n[method]} seeds)' if method in n.index and n[method] != n.max() else ''
             label = label.replace('$', '')
             lines.append(f'| {label}{seeds} | ' + ' | '.join(
-                cell(mean, sd, method, c, best, '.2f', 'md') for c in cols) + ' |')
+                cell(mean, sd, method, c, best, 'md') for c in cols) + ' |')
     return '\n'.join(lines)
 
 
 def latex(mean, sd, cols, tasks, best):
-    head = (r'\begin{tabular}{l' + 'c' * len(tasks) + 'cc}\n\\toprule\n'
-            r'& \multicolumn{' + str(len(tasks)) + r'}{c}{Per-task accuracy (\%)} & \multicolumn{2}{c}{Overall} \\'
+    head = (r'\begin{tabular}{l' + 'c' * len(tasks) + 'ccc}\n\\toprule\n'
+            r'& \multicolumn{' + str(len(tasks)) + r'}{c}{Per-task accuracy (\%)} & \multicolumn{3}{c}{Overall} \\'
             '\n' + r'\cmidrule(lr){2-' + str(len(tasks) + 1) + r'}\cmidrule(lr){' + str(len(tasks) + 2) + '-'
-            + str(len(tasks) + 3) + '}\n'
-            r'Method & ' + ' & '.join(SHORT.get(t, t) for t in tasks) + r' & Avg $\uparrow$ & Fairness $\downarrow$ \\'
+            + str(len(tasks) + 4) + '}\n'
+            r'Method & ' + ' & '.join(SHORT.get(t, t) for t in tasks) +
+            r' & Avg $\uparrow$ & $\mathcal{H}_{\mathrm{fair}}$ (\%) $\uparrow$ & Fairness $\downarrow$ \\'
             '\n\\midrule\n')
     body = []
     for group, rows in GROUPS:
@@ -151,10 +162,35 @@ def latex(mean, sd, cols, tasks, best):
             body.append(rf'\multicolumn{{{len(cols) + 1}}}{{l}}{{\textit{{{group}}}}} \\')
         for label, method in rows:
             name = rf'\textbf{{{label}}}' if method == 'ours' else r'\quad ' + label
-            body.append(name + ' & ' + ' & '.join(cell(mean, sd, method, c, best, '.2f', 'tex') for c in cols) + r' \\')
+            body.append(name + ' & ' + ' & '.join(cell(mean, sd, method, c, best, 'tex') for c in cols) + r' \\')
         body.append(r'\midrule')
     body[-1] = r'\bottomrule'
     return head + '\n'.join(body) + '\n\\end{tabular}\n'
+
+
+def paper(tex, root):
+    """Compile the tabular `tex` to table_paper.pdf and table_paper.png; a failure only prints a message."""
+    if not shutil.which('pdflatex'):
+        print('table_paper.pdf not written: pdflatex not found')
+        return
+    doc = ('\\documentclass[border=4pt]{standalone}\n\\usepackage{booktabs,amsmath}\n\\begin{document}\n'
+           + tex + '\\end{document}\n')
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, 'table_paper.tex'), 'w') as f:
+            f.write(doc)
+        cmds = [['pdflatex', '-interaction=nonstopmode', '-halt-on-error', 'table_paper.tex']]
+        if shutil.which('pdftoppm'):
+            cmds.append(['pdftoppm', '-png', '-singlefile', '-r', '300', 'table_paper.pdf', 'table_paper'])
+        try:
+            for cmd in cmds:
+                subprocess.run(cmd, cwd=tmp, check=True, timeout=120, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (subprocess.SubprocessError, OSError) as e:
+            print(f'table_paper not written: {e}')
+            return
+        for name in ('table_paper.pdf', 'table_paper.png'):
+            if os.path.exists(os.path.join(tmp, name)):
+                shutil.copyfile(os.path.join(tmp, name), os.path.join(root, name))
 
 
 def figure(mean, sd, cols, headers, best, path, title):
@@ -166,7 +202,7 @@ def figure(mean, sd, cols, headers, best, path, title):
     for group, rows in GROUPS:
         for label, method in rows:
             labels.append(label.replace('$', ''))
-            cells.append([cell(mean, sd, method, c, best, '.2f', 'txt').replace('**', '').replace('<u>', '')
+            cells.append([cell(mean, sd, method, c, best, 'txt').replace('**', '').replace('<u>', '')
                           .replace('</u>', '') for c in cols])
             shades.append(palette[group])
     fig, ax = plt.subplots(figsize=(2.0 + 1.55 * len(cols), 0.42 * (len(labels) + 2)))
@@ -212,8 +248,8 @@ def main(argv=None):
         raise SystemExit(f'no results under {root}')
     df.to_csv(os.path.join(root, 'table_long.csv'), index=False)
 
-    cols = [f'acc_{t}' for t in a.tasks] + ['Avg', 'Fairness']
-    headers = [SHORT.get(t, t) for t in a.tasks] + ['Avg ↑', 'Fairness ↓']
+    cols = [f'acc_{t}' for t in a.tasks] + ['Avg', 'Entropy', 'Fairness']
+    headers = [SHORT.get(t, t) for t in a.tasks] + ['Avg ↑', 'H_fair (%) ↑', 'Fairness ↓']
     main_df = df[df.method != 'individual']
     mean, sd, n = aggregate(main_df, cols)
     best = ranks(mean, cols, lower_better=('Fairness',))
@@ -223,10 +259,13 @@ def main(argv=None):
     with open(os.path.join(root, 'table.md'), 'w') as f:
         f.write(f'Accuracy (%): static merges, SMILE, WEMoE, E-WEMoE and MINGLE with {ROUTE_TEXT[a.static_route]}, '
                 f'FREE-Merging, MoW and Ours with '
-                f'{ROUTE_TEXT["gate"]}; Fairness (FairMerging F(D), mean over tasks); {a.model}, mean ± sd over seeds '
+                f'{ROUTE_TEXT["gate"]}; H_fair (normalized entropy of the per-task accuracies, in %); '
+                f'Fairness (FairMerging F(D), mean over tasks); {a.model}, mean ± sd over seeds '
                 f'{a.seeds}.\n\n{md}\n')
+    tex = latex(mean, sd, cols, a.tasks, best)
     with open(os.path.join(root, 'table.tex'), 'w') as f:
-        f.write(latex(mean, sd, cols, a.tasks, best))
+        f.write(tex)
+    paper(tex, root)
     figure(mean, sd, cols, headers, best, os.path.join(root, 'table.png'), f'Accuracy (%) — {a.model}')
 
     tcols = [f'true_{t}' for t in a.tasks] + ['AvgTrue']
@@ -235,7 +274,7 @@ def main(argv=None):
     lines = ['| Method | ' + ' | '.join(a.tasks) + ' | Avg |', '|---' * (len(tcols) + 1) + '|']
     for method in ['individual'] + methods:
         if method in tmean.index:
-            lines.append(f'| {method} | ' + ' | '.join(cell(tmean, tsd, method, c, tbest, '.2f', 'md') for c in tcols) + ' |')
+            lines.append(f'| {method} | ' + ' | '.join(cell(tmean, tsd, method, c, tbest, 'md') for c in tcols) + ' |')
     with open(os.path.join(root, 'table_true_head.md'), 'w') as f:
         f.write('Sanity check: accuracy (%) with the true task\'s head (no routing).\n\n' + '\n'.join(lines) + '\n')
     print(md)
